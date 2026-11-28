@@ -26,6 +26,64 @@ function canonicalWeekName(name: string): boolean {
   return /^(7[\s-]*d(ay)?s?|week(ly)?)$/i.test(name.trim());
 }
 
+interface DurationWindow {
+  family: string;
+  span: "session" | "week";
+  window: MagpieQuotaWindow;
+}
+
+/**
+ * Antigravity names its windows "<pool> · <duration>" ("Gemini · 5 hours").
+ * Split the duration off the end so both halves of a pool can be shown; a
+ * model-scoped name such as "Weekly Opus" still matches neither.
+ */
+function durationWindow(window: MagpieQuotaWindow): DurationWindow | undefined {
+  const name = windowName(window);
+  const separator = name.lastIndexOf("·");
+  const tail = separator >= 0 ? name.slice(separator + 1).trim() : name;
+  const span = canonicalSessionName(tail)
+    ? "session"
+    : canonicalWeekName(tail)
+      ? "week"
+      : undefined;
+  if (!span) return undefined;
+  const prefix = separator >= 0 ? name.slice(0, separator).trim() : "";
+  const pool = typeof window.pool === "string" ? window.pool.trim() : "";
+  return { family: prefix || pool, span, window };
+}
+
+/**
+ * Windows of a non-native account that map to a session/weekly pair. A
+ * provider may expose several pools (Antigravity reports Gemini and Claude &
+ * GPT separately); untouched pools are dropped so they do not crowd out the
+ * one the user is spending, while an account with no usage still keeps its
+ * first pool so it remains visible.
+ */
+function riderDurationWindows(account: MagpieQuotaAccount): MagpieQuotaWindow[] {
+  const pools = new Map<
+    string,
+    { session?: MagpieQuotaWindow; week?: MagpieQuotaWindow; used: number }
+  >();
+  for (const window of usableWindows(account)) {
+    const parsed = durationWindow(window);
+    if (!parsed) continue;
+    const entry = pools.get(parsed.family) ?? { used: 0 };
+    if (parsed.span === "session") entry.session ??= window;
+    else entry.week ??= window;
+    entry.used = Math.max(entry.used, windowUsed(window) ?? 0);
+    pools.set(parsed.family, entry);
+  }
+  if (pools.size === 0) return [];
+  const entries = [...pools.values()];
+  const active = entries.filter((entry) => entry.used > 0);
+  const chosen = active.length > 0 ? active : entries.slice(0, 1);
+  return chosen.flatMap((entry) =>
+    [entry.session, entry.week].filter(
+      (window): window is MagpieQuotaWindow => window !== undefined,
+    ),
+  );
+}
+
 /** Generic names a Codex account may use instead of 5h/7d, never model scopes. */
 const GENERIC_PRIMARY_NAME = /^(primary|main|default)$/i;
 const GENERIC_SECONDARY_NAME = /^(secondary|backup)$/i;
@@ -80,6 +138,11 @@ export function windowUsed(window: MagpieQuotaWindow): number | undefined {
 /** Window names are expected but not guaranteed by the wire. */
 export function windowName(window: MagpieQuotaWindow): string {
   return typeof window.name === "string" && window.name.trim() ? window.name.trim() : "Quota";
+}
+
+/** The account-wide 7-day window, if Magpie reports one. */
+function weekWindow(account: MagpieQuotaAccount): MagpieQuotaWindow | undefined {
+  return usableWindows(account).find((window) => canonicalWeekName(windowName(window)));
 }
 
 /** T3 Code requires 0..100; Magpie already reports percentages. */
@@ -163,8 +226,17 @@ function riderLabel(rider: MagpieQuotaAccount, sameNameCount: number): string {
  * T3 Code lays a driver's accounts out as grid columns (one per account) and
  * each window id as a row. A bar fills the row only when the pool has a
  * single account, so every non-native account rides on one Claude account
- * (`HubAccount.riders`) as a `weekly_scoped` row: one row per provider, its
- * tightest window. The carrier's own windows map to five_hour/seven_day.
+ * (`HubAccount.riders`) as `weekly_scoped` rows. A provider with session /
+ * weekly pools (Antigravity) gets both windows per pool; everyone else gets
+ * one row with its tightest window. The carrier's own windows map to
+ * five_hour/seven_day.
+ *
+ * The same carrier also mirrors each native Claude account's weekly window
+ * (`HubAccount.weeklyMirrors`). T3 merges hub accounts with its own sign-in
+ * by driver+email and keeps only the newer copy's whole `limits` object; when
+ * T3's own reading has Session but no Weekly, the merged Weekly row vanishes
+ * until the hub is read again. The mirrored `Weekly · <account>` row lives on
+ * the carrier (no email), so it survives that merge.
  *
  * `include` lets the server drop riders whose Magpie read failed too long ago.
  */
@@ -204,15 +276,46 @@ export function claudeUsageFor(
   }
 
   const riders = (account.riders ?? []).filter(include);
+  const weeklyMirrors = (account.weeklyMirrors ?? []).filter(include);
   const nameCounts = new Map<string, number>();
-  for (const rider of riders) {
-    const name = accountDisplayName(rider.quota);
+  for (const row of [...weeklyMirrors, ...riders]) {
+    const name = accountDisplayName(row.quota);
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
+  for (const mirror of weeklyMirrors) {
+    const week = weekWindow(mirror.quota);
+    if (!week) continue;
+    const label = riderLabel(mirror.quota, nameCounts.get(accountDisplayName(mirror.quota)) ?? 1);
+    limits.push({
+      kind: "weekly_scoped",
+      percent: clampPercent(windowUsed(week) as number),
+      resets_at: isoReset(week, mirror.referenceAt),
+      scope: { model: { display_name: uniqueScopedLabel(label, seenSlugs) } },
+    });
+  }
   for (const rider of riders) {
+    const label = riderLabel(rider.quota, nameCounts.get(accountDisplayName(rider.quota)) ?? 1);
+    const durationWindows = riderDurationWindows(rider.quota);
+    if (durationWindows.length > 0) {
+      for (const window of durationWindows) {
+        limits.push({
+          kind: "weekly_scoped",
+          percent: clampPercent(windowUsed(window) as number),
+          resets_at: isoReset(window, rider.referenceAt),
+          scope: {
+            model: {
+              display_name: uniqueScopedLabel(
+                `${label} · ${windowName(window)}`,
+                seenSlugs,
+              ),
+            },
+          },
+        });
+      }
+      continue;
+    }
     const headline = headlineWindow(rider.quota);
     if (!headline) continue;
-    const label = riderLabel(rider.quota, nameCounts.get(accountDisplayName(rider.quota)) ?? 1);
     limits.push({
       kind: "weekly_scoped",
       percent: clampPercent(windowUsed(headline) as number),
@@ -421,8 +524,12 @@ const CARRIER_KEY = "magpie/providers";
  * checked last, so riders on the native Claude account vanished whenever
  * T3's own Claude reading was newer (docs/mapping.md). Carried accounts
  * stay in the snapshot (and /v1/hub/status) but are disabled for T3.
+ *
+ * The carrier also mirrors native Claude weekly windows. The merge replaces
+ * the whole `limits` object, so when T3's newer reading only has Session the
+ * native Weekly row disappears; the mirror keeps it visible on the carrier.
  */
-function attachRiders(
+function attachCarrier(
   accounts: HubAccount[],
   byAuthIndex: Map<string, HubAccount>,
   fetchedAt: number,
@@ -430,7 +537,16 @@ function attachRiders(
   const riders = accounts.filter(
     (account) => !isNativeProvider(account.quota.provider) && !account.authFile.disabled,
   );
-  if (riders.length === 0) return;
+  // Only accounts with an email can be merged into T3's own sign-in, so only
+  // those need a merge-proof weekly row.
+  const weeklyMirrors = accounts.filter(
+    (account) =>
+      account.quota.provider === "claude" &&
+      !account.authFile.disabled &&
+      typeof account.authFile.email === "string" &&
+      weekWindow(account.quota) !== undefined,
+  );
+  if (riders.length === 0 && weeklyMirrors.length === 0) return;
 
   let authIndex = stableHash(CARRIER_KEY);
   let suffix = 2;
@@ -448,6 +564,7 @@ function attachRiders(
   byAuthIndex.set(authIndex, carrier);
 
   carrier.riders = riders;
+  carrier.weeklyMirrors = weeklyMirrors;
   for (const rider of riders) {
     rider.carriedBy = carrier.key;
     rider.authFile.disabled = true;
@@ -502,7 +619,7 @@ export function buildSnapshot(
     byAuthIndex.set(authIndex, account);
   }
 
-  attachRiders(accounts, byAuthIndex, fetchedAt);
+  attachCarrier(accounts, byAuthIndex, fetchedAt);
 
   return {
     fetchedAt,

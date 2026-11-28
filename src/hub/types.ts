@@ -131,6 +131,11 @@ export interface HubAccount {
   quota: MagpieQuotaAccount;
   /** Non-native accounts drawn as scoped rows of this Claude account. */
   riders?: HubAccount[];
+  /**
+   * Native Claude accounts whose weekly window is mirrored as a scoped row on
+   * this carrier, so T3's provider merge cannot hide the weekly quota.
+   */
+  weeklyMirrors?: HubAccount[];
   /** Key of the account that carries this one (it is hidden from T3 itself). */
   carriedBy?: string;
 }

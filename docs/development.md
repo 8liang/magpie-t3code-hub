@@ -20,7 +20,7 @@ export PATH="$HOME/.real/.bin:$PATH"
 
 ```bash
 bun install            # 只装开发依赖（@types/bun、typescript）
-bun test               # 93 个映射 / HTTP 契约测试
+bun test               # 99 个映射 / HTTP 契约测试
 bun run typecheck      # tsc --noEmit
 bun run dev            # 独立运行 Hub，默认 127.0.0.1:4319
 bun run token          # 打印 management key；支持 --data-dir / --key

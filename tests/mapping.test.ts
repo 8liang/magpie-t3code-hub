@@ -61,6 +61,13 @@ describe("auth-files projection", () => {
       "workbuddy-ai/workbuddy@example.com",
       "cursor/cursor@example.com",
     ]);
+    // Native weekly is mirrored onto the carrier; the native account itself
+    // stays visible and is not marked as carried.
+    expect(carrier?.weeklyMirrors?.map((mirror) => mirror.key)).toEqual([
+      "claude/claude@example.com",
+    ]);
+    expect(account("claude/claude@example.com").authFile.disabled).toBe(false);
+    expect(account("claude/claude@example.com").carriedBy).toBeUndefined();
   });
 
   test("auth indexes are stable, unique and round-trip through the snapshot", () => {
@@ -96,6 +103,13 @@ describe("usage translation", () => {
     expect(usage.five_hour).toBeNull();
     expect(usage.seven_day).toBeNull();
     expect(usage.limits).toEqual([
+      // Native Claude's weekly mirrored as the merge-proof fallback row.
+      {
+        kind: "weekly_scoped",
+        percent: 44,
+        resets_at: "2026-11-09T03:59:00.000Z",
+        scope: { model: { display_name: "Claude Code" } },
+      },
       // Qoder's tightest window (Credits 49.5%), not the first one.
       {
         kind: "weekly_scoped",
@@ -123,9 +137,164 @@ describe("usage translation", () => {
       (rider) => rider.quota.provider !== "cursor",
     ) as ClaudeUsage;
     expect(filtered.limits?.map((limit) => limit.scope?.model?.display_name)).toEqual([
+      "Claude Code",
       "Qoder",
       "WorkBuddy AI",
     ]);
+  });
+
+  test("keeps the 5-hour and weekly windows of an Antigravity pool apart", () => {
+    const make = (user: string, session: number, week: number) => ({
+      provider: "agy-cli",
+      name: "Antigravity (local agy CLI)",
+      user,
+      windows: [
+        {
+          name: "Gemini · 7 days",
+          used: week,
+          resetsAt: "2026-12-04T23:10:55Z",
+          pool: "Gemini",
+        },
+        {
+          name: "Gemini · 5 hours",
+          used: session,
+          resetsAt: "2026-11-28T04:10:55Z",
+          pool: "Gemini",
+        },
+        { name: "Claude & GPT · 7 days", used: 0, pool: "Claude & GPT" },
+        { name: "Claude & GPT · 5 hours", used: 0, pool: "Claude & GPT" },
+      ],
+    });
+    const built = buildSnapshot(
+      {
+        data: [
+          make("double.smile.fu@gmail.com", 97.828287, 24.568576),
+          make("tangdehua41@gmail.com", 0, 77.227375),
+        ],
+      },
+      { fetchedAt: NOW },
+    );
+    const carrier = built.accounts.find((entry) => entry.key === "magpie/providers")!;
+    const usage = claudeUsageFor(carrier, NOW) as ClaudeUsage;
+    expect(usage.limits?.map((limit) => limit.scope?.model?.display_name)).toEqual([
+      "Antigravity (local agy CLI) · double.smile.fu@gmail.com · Gemini · 5 hours",
+      "Antigravity (local agy CLI) · double.smile.fu@gmail.com · Gemini · 7 days",
+      "Antigravity (local agy CLI) · tangdehua41@gmail.com · Gemini · 5 hours",
+      "Antigravity (local agy CLI) · tangdehua41@gmail.com · Gemini · 7 days",
+    ]);
+    expect(usage.limits?.map((limit) => limit.percent)).toEqual([
+      97.828287,
+      24.568576,
+      0,
+      77.227375,
+    ]);
+    expect(usage.limits?.map((limit) => limit.resets_at)).toEqual([
+      "2026-11-28T04:10:55.000Z",
+      "2026-12-04T23:10:55.000Z",
+      "2026-11-28T04:10:55.000Z",
+      "2026-12-04T23:10:55.000Z",
+    ]);
+  });
+
+  test("keeps a first Antigravity pool visible when every pool is untouched", () => {
+    const built = buildSnapshot(
+      {
+        data: [
+          {
+            provider: "agy-cli",
+            name: "Antigravity (local agy CLI)",
+            user: "idle@example.com",
+            windows: [
+              { name: "Gemini · 7 days", used: 0, pool: "Gemini" },
+              { name: "Gemini · 5 hours", used: 0, pool: "Gemini" },
+              { name: "Claude & GPT · 7 days", used: 0, pool: "Claude & GPT" },
+              { name: "Claude & GPT · 5 hours", used: 0, pool: "Claude & GPT" },
+            ],
+          },
+        ],
+      },
+      { fetchedAt: NOW },
+    );
+    const carrier = built.accounts.find((entry) => entry.key === "magpie/providers")!;
+    const usage = claudeUsageFor(carrier, NOW) as ClaudeUsage;
+    expect(usage.limits?.map((limit) => limit.scope?.model?.display_name)).toEqual([
+      "Antigravity (local agy CLI) · Gemini · 5 hours",
+      "Antigravity (local agy CLI) · Gemini · 7 days",
+    ]);
+  });
+
+  test("keeps the weekly fallback visible even when T3's own Claude copy wins the merge", () => {
+    const carrier = account("magpie/providers");
+    const reply = usageFor(carrier, "https://api.anthropic.com/api/oauth/usage");
+    expect(reply.status_code).toBe(200);
+    const usage = JSON.parse(reply.body) as ClaudeUsage;
+    expect(usage.five_hour).toBeNull();
+    expect(usage.seven_day).toBeNull();
+    expect(usage.limits).toContainEqual({
+      kind: "weekly_scoped",
+      percent: 44,
+      resets_at: "2026-11-09T03:59:00.000Z",
+      scope: { model: { display_name: "Claude Code" } },
+    });
+  });
+
+  test("mirrors weekly only for mergeable native Claude accounts", () => {
+    const withoutEmail = buildSnapshot(
+      {
+        data: [
+          {
+            provider: "claude",
+            name: "Claude Code",
+            windows: [
+              { name: "5 hours", used: 10 },
+              { name: "7 days", used: 20 },
+            ],
+          },
+        ],
+      },
+      { fetchedAt: NOW },
+    );
+    expect(withoutEmail.accounts).toHaveLength(1);
+    expect(withoutEmail.accounts.some((entry) => entry.key === "magpie/providers")).toBe(false);
+
+    const noWeekly = buildSnapshot(
+      {
+        data: [
+          {
+            provider: "claude",
+            name: "Claude Code",
+            user: "session-only@example.com",
+            windows: [{ name: "5 hours", used: 10 }],
+          },
+        ],
+      },
+      { fetchedAt: NOW },
+    );
+    expect(noWeekly.accounts).toHaveLength(1);
+    expect(noWeekly.accounts.some((entry) => entry.key === "magpie/providers")).toBe(false);
+  });
+
+  test("labels mirrored weekly rows by user when native Claude accounts share a name", () => {
+    const make = (user: string, week: number) => ({
+      provider: "claude",
+      name: "Claude Code",
+      user,
+      windows: [
+        { name: "5 hours", used: 1 },
+        { name: "7 days", used: week },
+      ],
+    });
+    const built = buildSnapshot(
+      { data: [make("a@example.com", 10), make("b@example.com", 20)] },
+      { fetchedAt: NOW },
+    );
+    const carrier = built.accounts.find((entry) => entry.key === "magpie/providers")!;
+    const usage = claudeUsageFor(carrier, NOW) as ClaudeUsage;
+    expect(usage.limits?.map((limit) => limit.scope?.model?.display_name)).toEqual([
+      "Claude Code · a@example.com",
+      "Claude Code · b@example.com",
+    ]);
+    expect(usage.limits?.map((limit) => limit.percent)).toEqual([10, 20]);
   });
 
   test("names rows by user when a provider has several accounts, with distinct row ids", () => {
