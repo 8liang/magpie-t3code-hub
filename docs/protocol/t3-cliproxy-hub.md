@@ -185,7 +185,7 @@ Hub 用于在借用已有监听器前确认对方是同一配置（管理 key �
 ```json
 {
   "service": "magpie-t3code-hub",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "magpieQuotaUrl": "http://127.0.0.1:3425/v1/magpie/quotas",
   "dataDir": "/Users/me/.config/magpie-t3code-hub"
 }
