@@ -1,6 +1,6 @@
 {
   "name": "magpie-t3code-hub",
-  "version": "0.1.1",
+  "version": "1.0.0",
   "private": true,
   "description": "Magpie gateway middleware that serves Magpie quotas as a CLIProxyAPI-compatible usage hub for T3 Code.",
   "type": "module",
@@ -23,6 +23,18 @@
     "name": "T3 Code Hub",
     "hooks": "./src/hooks.ts",
     "middleware": "./src/hub.middleware.js",
+    "page": {
+      "title": "T3 Code Hub",
+      "titles": {
+        "zh": "T3 Code Hub"
+      },
+      "file": "ui/page.html",
+      "icon": "ui/icon.svg",
+      "service": {
+        "port": 4319,
+        "option": "port"
+      }
+    },
     "panels": [
       {
         "slot": "settings",

@@ -7,6 +7,10 @@ import type {
   CliproxyAuthFile,
   CodexUsage,
   CodexUsageWindow,
+  HttpQuotaAccount,
+  HttpQuotaResponse,
+  HttpQuotaWindow,
+  HttpQuotaWindowKind,
   HubAccount,
   HubSnapshot,
   MagpieQuotaAccount,
@@ -632,4 +636,73 @@ export function buildSnapshot(
 
 export function authFiles(snapshot: HubSnapshot): CliproxyAuthFile[] {
   return snapshot.accounts.map((account) => account.authFile);
+}
+
+function httpWindowKind(label: string): HttpQuotaWindowKind {
+  const separator = label.lastIndexOf("·");
+  const tail = separator >= 0 ? label.slice(separator + 1).trim() : label.trim();
+  if (canonicalSessionName(tail)) return "session";
+  if (canonicalWeekName(tail) || /\bweek(ly)?\b/i.test(label)) return "weekly";
+  if (/^(30[\s-]*d(ay)?s?|month(ly)?)$/i.test(tail) || /\bmonth(ly)?\b/i.test(label)) {
+    return "monthly";
+  }
+  return "other";
+}
+
+function uniqueWindowId(label: string, index: number, seen: Set<string>): string {
+  const raw = scopedSlug(label).replace(/^_+|_+$/g, "");
+  const base = raw || `window_${index + 1}`;
+  let id = base;
+  let suffix = 2;
+  while (seen.has(id)) {
+    id = `${base}_${suffix}`;
+    suffix += 1;
+  }
+  seen.add(id);
+  return id;
+}
+
+function httpAccountLabel(quota: MagpieQuotaAccount): string {
+  const name = accountDisplayName(quota);
+  const user = typeof quota.user === "string" ? quota.user.trim() : "";
+  return user && user !== name ? `${name} · ${user}` : name;
+}
+
+/**
+ * Projects a snapshot into T3 Code's generic HTTP quota source format
+ * (`+ Add HTTP source`, `version: 1`). Unlike CLIProxyAPI, every Magpie
+ * provider gets its own account and all of its usable windows directly.
+ */
+export function httpQuotaResponse(
+  snapshot: HubSnapshot,
+  include: (account: HubAccount) => boolean = () => true,
+): HttpQuotaResponse {
+  const accounts: HttpQuotaAccount[] = [];
+  for (const account of snapshot.accounts) {
+    if (account.key === CARRIER_KEY) continue;
+    if (account.quota.lapsed) continue;
+    if (!include(account)) continue;
+    const rawWindows = usableWindows(account.quota);
+    if (rawWindows.length === 0) continue;
+
+    const seenIds = new Set<string>();
+    const windows: HttpQuotaWindow[] = rawWindows.map((window, index) => {
+      const label = windowName(window);
+      const resetsAt = isoReset(window, account.referenceAt);
+      return {
+        id: uniqueWindowId(label, index, seenIds),
+        kind: httpWindowKind(label),
+        label,
+        usedPercent: clampPercent(windowUsed(window) as number),
+        ...(resetsAt ? { resetsAt } : {}),
+      };
+    });
+
+    accounts.push({
+      id: account.key,
+      label: httpAccountLabel(account.quota),
+      windows,
+    });
+  }
+  return { version: 1, accounts };
 }

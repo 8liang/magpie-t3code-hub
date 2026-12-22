@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { bearerToken, resolveDataDir, resolveToken, tokenMatches } from "./auth";
 import {
   optionPresent,
@@ -11,6 +12,7 @@ import {
   authFiles,
   buildSnapshot,
   clampPercent,
+  httpQuotaResponse,
   usageFor,
   usableWindows,
   windowName,
@@ -25,6 +27,19 @@ import type {
   QuotaFetcher,
 } from "./types";
 import { clientUrl, removeHubStatus, writeHubStatus } from "./status";
+import {
+  inspectT3CodeSource,
+  readWireState,
+  removeT3CodeSource,
+  resolveT3SettingsPath,
+  syncT3CodeSource,
+  T3_DEFAULT_LABEL,
+  T3_HTTP_DEFAULT_LABEL,
+  T3_HTTP_SOURCE_ID,
+  T3_SOURCE_ID,
+  writeWireState,
+} from "./t3wire";
+import { renderUiPage } from "./ui";
 import { DEFAULT_HUB_HOST, DEFAULT_HUB_PORT, DEFAULT_MAGPIE_QUOTA_URL } from "./constants";
 import { apiReply } from "./replies";
 import { packageVersion } from "./version";
@@ -51,6 +66,10 @@ export interface StartHubOptions {
   backoffMs?: number;
   /** Keep the process alive while waiting to take over a borrowed hub. */
   keepAliveOnBorrow?: boolean;
+  /** Auto-register this hub in T3 Code's settings.json on startup (default true when port > 0). */
+  autoWireT3Code?: boolean;
+  /** Explicit path to T3 Code's settings.json (mainly for tests; null disables). */
+  t3SettingsPath?: string | null;
   fetchQuotas?: QuotaFetcher;
   logger?: HubLogger;
   /** Injected clock, mainly for tests. */
@@ -308,6 +327,7 @@ export async function startHub(
   const logger = options.logger ?? defaultLogger();
   const now = options.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
+  const uiToken = randomBytes(24).toString("hex");
   const quotaSource = new QuotaSource({
     url: config.magpieQuotaUrl,
     managementKey: config.magpieManagementKey,
@@ -353,6 +373,13 @@ export async function startHub(
     return { snapshot: current };
   }
 
+  function accountServable(entry: HubAccount): boolean {
+    return (
+      !optionString(entry.quota.error) ||
+      (optionString(entry.quota.readAt) !== undefined && !isExpired(entry.referenceAt, true))
+    );
+  }
+
   function ageMs(fetchedAt: number): number {
     return Math.max(0, now() - fetchedAt);
   }
@@ -374,11 +401,186 @@ export async function startHub(
     return tokenMatches(config.managementKey, bearerToken(request));
   }
 
+  function effectiveT3SettingsPath(): string | null {
+    if (options.t3SettingsPath !== undefined) return options.t3SettingsPath;
+    if (config.port === 0) return null;
+    return resolveT3SettingsPath();
+  }
+
+  function isAllowedUiHost(request: Request): boolean {
+    const rawHost = (request.headers.get("host") ?? "").trim().toLowerCase();
+    if (!rawHost) return false;
+    const hostname = rawHost.startsWith("[")
+      ? rawHost.slice(0, rawHost.indexOf("]") + 1)
+      : rawHost.split(":")[0] ?? "";
+    const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+    return bare === "127.0.0.1" || bare === "localhost" || bare === "::1" || bare === config.host.toLowerCase();
+  }
+
+  function isAllowedUiOrigin(origin: string | null): boolean {
+    if (!origin) return true;
+    if (origin === "null") return true;
+    try {
+      const parsed = new URL(origin);
+      const bare = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+        ? parsed.hostname.slice(1, -1)
+        : parsed.hostname;
+      return (
+        bare === "127.0.0.1" ||
+        bare === "localhost" ||
+        bare === "::1" ||
+        bare.toLowerCase() === config.host.toLowerCase()
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function uiCorsHeaders(request: Request): Record<string, string> {
+    const origin = request.headers.get("origin");
+    if (!origin || !isAllowedUiOrigin(origin)) return {};
+    return {
+      "access-control-allow-origin": origin,
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "Content-Type, X-UI-Token",
+      vary: "Origin",
+    };
+  }
+
+  function uiAuthorized(request: Request): boolean {
+    return tokenMatches(uiToken, request.headers.get("x-ui-token"));
+  }
+
+  async function buildUiState() {
+    const settingsPath = effectiveT3SettingsPath();
+    const wireState = readWireState(config.dataDir);
+    const httpUrl = `${handle.url}/v1/hub/quotas`;
+    const hub = inspectT3CodeSource({
+      settingsPath,
+      sourceId: T3_SOURCE_ID,
+      kind: "cliproxy",
+      url: handle.url,
+      managementKey: config.managementKey,
+      lastWiredKeyHash: wireState.lastWiredKeyHash,
+      defaultLabel: T3_DEFAULT_LABEL,
+    });
+    const http = inspectT3CodeSource({
+      settingsPath,
+      sourceId: T3_HTTP_SOURCE_ID,
+      kind: "http",
+      url: httpUrl,
+      managementKey: config.managementKey,
+      lastWiredKeyHash: wireState.lastWiredKeyHash,
+      defaultLabel: T3_HTTP_DEFAULT_LABEL,
+    });
+
+    const gate = await servableSnapshot();
+    const accounts =
+      "error" in gate ? [] : httpQuotaResponse(gate.snapshot, accountServable).accounts;
+
+    return {
+      version: config.version,
+      url: handle.url,
+      httpUrl,
+      managementKey: config.managementKey,
+      t3SettingsPath: settingsPath ?? "",
+      t3Installed: hub.exists,
+      hub,
+      http,
+      accounts,
+      ...("error" in gate ? { upstreamError: gate.error } : {}),
+    };
+  }
+
   const handler = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const path = normalizePath(url.pathname);
 
     try {
+      if (request.method === "GET" && path === "/") {
+        if (!isAllowedUiHost(request)) return json({ error: "forbidden host" }, 403);
+        const initialState = await buildUiState();
+        const html = renderUiPage({
+          uiToken,
+          initialState,
+          theme: url.searchParams.get("theme") ?? undefined,
+          lang: url.searchParams.get("lang") ?? undefined,
+        });
+        return new Response(html, {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "content-security-policy": `default-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:${handle.port} http://localhost:${handle.port}; img-src 'self' data:`,
+          },
+        });
+      }
+
+      if (path.startsWith("/api/ui/")) {
+        if (!isAllowedUiHost(request)) return json({ error: "forbidden host" }, 403);
+        const origin = request.headers.get("origin");
+        if (origin && !isAllowedUiOrigin(origin)) {
+          return json({ error: "forbidden origin" }, 403);
+        }
+        const cors = uiCorsHeaders(request);
+
+        if (request.method === "OPTIONS") {
+          return new Response(null, { status: 204, headers: cors });
+        }
+
+        if (!uiAuthorized(request)) return json({ error: "unauthorized" }, 401, cors);
+
+        if (request.method === "GET" && path === "/api/ui/state") {
+          return json(await buildUiState(), 200, cors);
+        }
+
+        if (request.method === "POST" && (path === "/api/ui/t3/install" || path === "/api/ui/t3/remove")) {
+          const body = await readBody(request);
+          if (!isRecord(body) || (body.mode !== "cliproxy" && body.mode !== "http")) {
+            return json({ error: "Expected { mode: 'cliproxy' | 'http' }." }, 400, cors);
+          }
+          const mode = body.mode;
+          const settingsPath = effectiveT3SettingsPath();
+          const sourceId = mode === "cliproxy" ? T3_SOURCE_ID : T3_HTTP_SOURCE_ID;
+          const wireState = readWireState(config.dataDir);
+
+          if (path === "/api/ui/t3/install") {
+            const targetUrl = mode === "cliproxy" ? handle.url : `${handle.url}/v1/hub/quotas`;
+            const result = syncT3CodeSource({
+              settingsPath,
+              sourceId,
+              kind: mode,
+              url: targetUrl,
+              managementKey: config.managementKey,
+              lastWiredKeyHash: wireState.lastWiredKeyHash,
+              forceEnable: true,
+              label: mode === "cliproxy" ? T3_DEFAULT_LABEL : T3_HTTP_DEFAULT_LABEL,
+            });
+            if (result.error) return json({ error: result.error, result }, 400, cors);
+            if (result.status === "t3-not-found") {
+              return json({ error: "T3 Code settings.json was not found.", result }, 404, cors);
+            }
+            writeWireState(config.dataDir, {
+              lastWiredKeyHash: result.wiredKeyHash || wireState.lastWiredKeyHash,
+              ...(mode === "cliproxy" ? {} : wireState.hubOptOut ? { hubOptOut: true } : {}),
+            });
+            return json({ ok: true, result, state: await buildUiState() }, 200, cors);
+          }
+
+          const result = removeT3CodeSource({ settingsPath, sourceId });
+          if (result.error) return json({ error: result.error, result }, 400, cors);
+          if (mode === "cliproxy") {
+            writeWireState(config.dataDir, {
+              lastWiredKeyHash: wireState.lastWiredKeyHash,
+              hubOptOut: true,
+            });
+          }
+          return json({ ok: true, result, state: await buildUiState() }, 200, cors);
+        }
+
+        return json({ error: "not found" }, 404, cors);
+      }
+
       if (request.method === "GET" && path === "/healthz") {
         // Liveness only: no upstream URL, errors or account data on an
         // unauthenticated endpoint that may be bound beyond loopback.
@@ -403,7 +605,11 @@ export async function startHub(
         );
       }
 
-      if (path.startsWith("/v0/management/") || path === "/v1/hub/status") {
+      if (
+        path.startsWith("/v0/management/") ||
+        path === "/v1/hub/status" ||
+        path === "/v1/hub/quotas"
+      ) {
         if (!authorized(request)) {
           return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
         }
@@ -427,9 +633,6 @@ export async function startHub(
       }
 
       if (request.method === "POST" && path === "/v0/management/api-call") {
-        const accountServable = (entry: HubAccount): boolean =>
-          !optionString(entry.quota.error) ||
-          (optionString(entry.quota.readAt) !== undefined && !isExpired(entry.referenceAt, true));
         const body = await readBody(request);
         if (!isRecord(body)) return json({ error: "api-call expects an object." }, 400);
         const call = body as CliproxyApiCallRequest;
@@ -462,6 +665,12 @@ export async function startHub(
         // T3 Code only calls this after redeeming a reset credit. The hub
         // advertises none, but answer cleanly for CLIProxyAPI compatibility.
         return json({ ok: true });
+      }
+
+      if (request.method === "GET" && path === "/v1/hub/quotas") {
+        const gate = await servableSnapshot();
+        if ("error" in gate) return json({ error: gate.error }, 503);
+        return json(httpQuotaResponse(gate.snapshot, accountServable));
       }
 
       if (request.method === "GET" && path === "/v1/hub/status") {
@@ -597,6 +806,39 @@ export async function startHub(
     const loopbackHosts = new Set(["127.0.0.1", "localhost", "::1"]);
     if (!loopbackHosts.has(actualHost)) {
       logger.warn(`bound to ${actualHost}; the hub is reachable beyond loopback and still requires its token`);
+    }
+
+    const shouldAutoWire =
+      options.autoWireT3Code !== false &&
+      (options.t3SettingsPath !== undefined || config.port > 0);
+    if (shouldAutoWire) {
+      const settingsPath = effectiveT3SettingsPath();
+      try {
+        const wireState = readWireState(config.dataDir);
+        if (!wireState.hubOptOut) {
+          const wire = syncT3CodeSource({
+            settingsPath,
+            sourceId: T3_SOURCE_ID,
+            kind: "cliproxy",
+            url: handle.url,
+            managementKey: config.managementKey,
+            lastWiredKeyHash: wireState.lastWiredKeyHash,
+            label: T3_DEFAULT_LABEL,
+          });
+          if (wire.wiredKeyHash && wire.wiredKeyHash !== wireState.lastWiredKeyHash) {
+            writeWireState(config.dataDir, { ...wireState, lastWiredKeyHash: wire.wiredKeyHash });
+          }
+          if (wire.error) {
+            logger.warn(`T3 Code auto-wire skipped: ${wire.error}`);
+          } else if (wire.changed && settingsPath) {
+            logger.info(`auto-wired T3 Code hub in ${settingsPath}`);
+          }
+        }
+      } catch (error) {
+        logger.warn(
+          `T3 Code auto-wire failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
 
     // Warm the cache so /readyz is meaningful before T3's first request.

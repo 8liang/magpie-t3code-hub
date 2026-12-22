@@ -8,15 +8,16 @@
 
 const zh = () => (magpie.theme?.lang || navigator.language || "").toLowerCase().startsWith("zh");
 const T = {
+  httpUrl: ["HTTP source URL", "HTTP source 地址"],
   address: ["Hub address", "Hub 地址"],
-  key: ["Management key", "Management key"],
+  key: ["Bearer token / key", "Bearer token / key"],
   copy: ["Copy", "复制"],
   copied: ["Copied", "已复制"],
   show: ["Show", "显示"],
   hide: ["Hide", "隐藏"],
   howto: [
-    "In T3 Code: Settings → Providers → Usage providers → Add a CLIProxyAPI hub, and enter these two values.",
-    "在 T3 Code 中打开 Settings → Providers → Usage providers → Add a CLIProxyAPI hub，填入上面两项。",
+    "Local T3 Code is auto-configured on startup (~/.t3/userdata/settings.json). For remote T3 Code or manual setup: use “Add hub” with the Hub address (native progress-bar UI), or “Add HTTP source” with the HTTP source URL.",
+    "本机 T3 Code 会在插件启动时自动写入配置（~/.t3/userdata/settings.json），无需手动填表。如需远程接入或手动配置：在 T3 Code 里用 “Add hub” 填 Hub 地址（原生进度条风格），或用 “Add HTTP source” 填 HTTP source 地址。",
   ],
   none: [
     "No key is saved in this plugin's options yet. The hub is using the key in its token file, which this panel can't read.",
@@ -103,8 +104,9 @@ async function render() {
   const key = text(opts.managementKey) || text(opts.token);
   const shownHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const address = `http://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${port}`;
+  const httpUrl = `${address}/v1/hub/quotas`;
 
-  const parts = [field(t("address"), address, false)];
+  const parts = [field(t("httpUrl"), httpUrl, false), field(t("address"), address, false)];
   if (key) {
     parts.push(field(t("key"), key, true), el("p", { className: "note", textContent: t("howto") }));
   } else {

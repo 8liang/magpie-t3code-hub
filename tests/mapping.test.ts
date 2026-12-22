@@ -4,6 +4,7 @@ import {
   buildSnapshot,
   claudeUsageFor,
   codexUsageFor,
+  httpQuotaResponse,
   usageFor,
 } from "../src/hub/mapping";
 import type { ClaudeUsage, CodexUsage } from "../src/hub/types";
@@ -701,5 +702,95 @@ describe("usage translation", () => {
     expect(
       (codexUsageFor(creditsOnly.accounts[0]!, NOW) as CodexUsage).rate_limit?.primary_window,
     ).toBeNull();
+  });
+});
+
+describe("HTTP quota source projection", () => {
+  test("projects every drawable Magpie account natively without the synthetic carrier", () => {
+    const reply = httpQuotaResponse(snapshot);
+    expect(reply.version).toBe(1);
+
+    const ids = reply.accounts.map((entry) => entry.id);
+    expect(ids).not.toContain("magpie/providers");
+    expect(ids).not.toContain("workbuddy/lapsed@example.com");
+    expect(ids).not.toContain("deepseek/DeepSeek");
+    expect(ids).not.toContain("opencode-zen-free/API key");
+
+    const byId = new Map(reply.accounts.map((entry) => [entry.id, entry]));
+
+    const claude = byId.get("claude/claude@example.com");
+    expect(claude?.label).toBe("Claude Code · claude@example.com");
+    expect(claude?.windows).toEqual([
+      {
+        id: "5_hours",
+        kind: "session",
+        label: "5 hours",
+        usedPercent: 11,
+        resetsAt: "2026-11-05T06:49:00.000Z",
+      },
+      {
+        id: "7_days",
+        kind: "weekly",
+        label: "7 days",
+        usedPercent: 44,
+        resetsAt: "2026-11-09T03:59:00.000Z",
+      },
+      {
+        id: "opus",
+        kind: "other",
+        label: "Opus",
+        usedPercent: 7,
+        resetsAt: "2026-11-05T10:59:00.000Z",
+      },
+    ]);
+
+    const qoder = byId.get("qoder/qoder@example.com");
+    expect(qoder?.label).toBe("Qoder · qoder@example.com");
+    expect(qoder?.windows).toHaveLength(3);
+    expect(qoder?.windows[2]).toEqual({
+      id: "shared_credits",
+      kind: "other",
+      label: "Shared credits",
+      usedPercent: 0,
+    });
+    expect("resetsAt" in (qoder?.windows[2] ?? {})).toBe(false);
+  });
+
+  test("classifies duration kinds and ensures unique non-empty window ids", () => {
+    const custom = buildSnapshot(
+      {
+        data: [
+          {
+            provider: "antigravity",
+            name: "Antigravity",
+            user: "ag@example.com",
+            windows: [
+              { name: "Gemini · 5 hours", used: 20 },
+              { name: "Gemini · 7 days", used: 65 },
+              { name: "Monthly credits", used: 12 },
+              { name: "中文窗口", used: 30 },
+              { name: "中文窗口", used: 40 },
+              { name: "Bonus note", text: true, display: "+$10" },
+            ],
+          },
+        ],
+      },
+      { fetchedAt: NOW },
+    );
+
+    const reply = httpQuotaResponse(custom);
+    expect(reply.accounts).toHaveLength(1);
+    expect(reply.accounts[0]?.windows).toEqual([
+      { id: "gemini_5_hours", kind: "session", label: "Gemini · 5 hours", usedPercent: 20 },
+      { id: "gemini_7_days", kind: "weekly", label: "Gemini · 7 days", usedPercent: 65 },
+      { id: "monthly_credits", kind: "monthly", label: "Monthly credits", usedPercent: 12 },
+      { id: "window_4", kind: "other", label: "中文窗口", usedPercent: 30 },
+      { id: "window_5", kind: "other", label: "中文窗口", usedPercent: 40 },
+    ]);
+  });
+
+  test("omits accounts rejected by the servability filter", () => {
+    const reply = httpQuotaResponse(snapshot, (entry) => !entry.quota.error);
+    expect(reply.accounts.map((entry) => entry.id)).not.toContain("cursor/cursor@example.com");
   });
 });

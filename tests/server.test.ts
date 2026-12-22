@@ -3,7 +3,13 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureHub, startHub, stopActiveHub, validateHubOptions, type HubHandle } from "../src/hub/server";
-import type { ClaudeUsage, CliproxyApiCallResponse, CliproxyAuthFilesResponse, CodexUsage } from "../src/hub/types";
+import type {
+  ClaudeUsage,
+  CliproxyApiCallResponse,
+  CliproxyAuthFilesResponse,
+  CodexUsage,
+  HttpQuotaResponse,
+} from "../src/hub/types";
 import { fixture, NOW } from "./fixtures";
 
 const KEY = "test-management-key";
@@ -956,6 +962,60 @@ describe("hub HTTP surface", () => {
     } finally {
       await blocker.stop(true);
       await stopActiveHub();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("HTTP quota source endpoint requires Bearer auth and serves T3 v1 format", async () => {
+    expect((await fetch(`${base}/v1/hub/quotas`)).status).toBe(401);
+    expect(
+      (await fetch(`${base}/v1/hub/quotas`, { headers: { authorization: "Bearer wrong-key" } }))
+        .status,
+    ).toBe(401);
+
+    const response = await fetch(`${base}/v1/hub/quotas`, auth());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as HttpQuotaResponse;
+    expect(body.version).toBe(1);
+
+    const ids = body.accounts.map((entry) => entry.id);
+    expect(ids).toContain("claude/claude@example.com");
+    expect(ids).toContain("codex/codex@example.com");
+    expect(ids).toContain("qoder/qoder@example.com");
+    expect(ids).toContain("workbuddy-ai/workbuddy@example.com");
+    // Fixture's cursor account has an error and no readAt, so it is not servable.
+    expect(ids).not.toContain("cursor/cursor@example.com");
+    expect(ids).not.toContain("magpie/providers");
+
+    // Trailing slash is normalized just like management routes.
+    expect((await fetch(`${base}/v1/hub/quotas/`, auth())).status).toBe(200);
+  });
+
+  test("HTTP quota source returns 503 when Magpie is unavailable or expired", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "magpie-t3code-hub-http-503-"));
+    let now = NOW;
+    let failing = false;
+    const hub = await startHub({
+      port: 0,
+      managementKey: KEY,
+      dataDir: dir,
+      maxStaleMs: 60_000,
+      cacheTtlMs: 1_000,
+      backoffMs: 1_000,
+      fetchQuotas: async () => {
+        if (failing) throw new Error("magpie is down");
+        return fixture;
+      },
+      logger: silent,
+      now: () => now,
+    });
+    try {
+      expect((await fetch(`${hub.url}/v1/hub/quotas`, auth())).status).toBe(200);
+      failing = true;
+      now += 120_000;
+      expect((await fetch(`${hub.url}/v1/hub/quotas`, auth())).status).toBe(503);
+    } finally {
+      await hub.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   });

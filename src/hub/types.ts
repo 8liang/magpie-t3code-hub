@@ -1,10 +1,11 @@
 /**
  * Shared types for the Magpie → T3 Code quota hub.
  *
- * The wire shapes fall into three groups:
+ * The wire shapes fall into four groups:
  * - Magpie `/v1/magpie/quotas` (source)
  * - CLIProxyAPI management API consumed by T3 Code (hub surface)
  * - provider-native usage replies that T3 Code's cliproxy adapter parses
+ * - T3 Code generic HTTP quota source (`version: 1`) reply
  */
 
 /** One quota window as Magpie reports it. `used` is a 0-100 percentage. */
@@ -168,6 +169,29 @@ export interface HubLogger {
   info(message: string): void;
   warn(message: string): void;
   error(message: string): void;
+}
+
+/** T3 Code generic HTTP quota source (`+ Add HTTP source`) wire format. */
+export type HttpQuotaWindowKind = "session" | "weekly" | "monthly" | "other";
+
+export interface HttpQuotaWindow {
+  id: string;
+  kind: HttpQuotaWindowKind;
+  label: string;
+  usedPercent: number;
+  resetsAt?: string;
+}
+
+export interface HttpQuotaAccount {
+  id: string;
+  label: string;
+  providerInstanceId?: string;
+  windows: HttpQuotaWindow[];
+}
+
+export interface HttpQuotaResponse {
+  version: 1;
+  accounts: HttpQuotaAccount[];
 }
 
 /** Injectable quota reader, used by tests and the standalone server. */

@@ -2,7 +2,7 @@
 
 `magpie-t3code-hub` 是一个 **Magpie Bun 插件**。它在 Magpie 的插件宿主里启动一个只监听本机回环地址的 HTTP 服务，把 Magpie 的额度数据翻译成 T3 Code 能识别的 **CLIProxyAPI Hub** 协议。
 
-> 当前版本：`0.1.1`　默认监听：`127.0.0.1:4319`　数据源：Magpie `http://127.0.0.1:3425/v1/magpie/quotas`
+> 当前版本：`1.0.0`　默认监听：`127.0.0.1:4319`　数据源：Magpie `http://127.0.0.1:3425/v1/magpie/quotas`
 >
 > 验证环境：Magpie `0.1.3044`、T3 Code `0.1.7 (Beta)`、Bun `1.2.17`（开发）/ Magpie 内置 Bun `1.4.4`（插件宿主）。
 

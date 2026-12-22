@@ -40,6 +40,7 @@ export function hubOptions(raw: Record<string, unknown> = {}): StartHubOptions {
     fetchTimeoutMs: strictOptionNumber(raw.fetchTimeoutMs, "fetchTimeoutMs"),
     maxStaleMs: strictOptionNumber(raw.maxStaleMs, "maxStaleMs"),
     backoffMs: strictOptionNumber(raw.backoffMs, "backoffMs"),
+    autoWireT3Code: typeof raw.autoWireT3Code === "boolean" ? raw.autoWireT3Code : undefined,
     logger,
   };
 }
