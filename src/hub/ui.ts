@@ -279,7 +279,9 @@ export function renderUiPage(options: {
   document.getElementById("accountsSub").textContent = L.accountsSub;
 
   let toastTimer = null;
+  let reloading = false;
   function showToast(msg, isError = false) {
+    if (reloading) return;
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.className = "toast show" + (isError ? " error" : "");
@@ -299,6 +301,15 @@ export function renderUiPage(options: {
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
+    if (res.status === 401) {
+      // The hub restarted with a new per-process UI token. GET / embeds the
+      // current token, so reload to recover instead of showing "unauthorized".
+      if (!reloading) {
+        reloading = true;
+        location.reload();
+      }
+      throw new Error("unauthorized");
+    }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
     return data;
