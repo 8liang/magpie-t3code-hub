@@ -34,7 +34,7 @@
 ```bash
 # 存活：只说明进程还在
 curl -s http://127.0.0.1:4319/healthz | jq
-# { "ok": true, "service": "magpie-t3code-hub", "version": "1.0.0" }
+# { "ok": true, "service": "magpie-t3code-hub", "version": "1.0.1" }
 
 # 就绪：最近一次额度读取成功且在 maxStaleMs 内
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4319/readyz
